@@ -1,6 +1,8 @@
+#include <ctype.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "util.h"
@@ -10,36 +12,53 @@
 #define VERSION "1.0"
 #define REPO_URL "https://github.com/nanohills/coreutils"
 
+#define CLR_WHITE "\033[1;97m"
+#define CLR_RESET "\033[0m"
 
 typedef struct opt_type {
     char short_option;
     const char *long_option;
+    bool *flag;
     const char *description;
-    bool flag;
 } opt_type;
 
-
-static opt_type opts[] = {
-    {'l', "lines",           "print the newline counts",              false},
-    {'w', "words",           "print the word counts",                 false},
-    {'m', "chars",           "print the character counts",            false},
-    {'c', "bytes",           "print the byte counts",                 false},
-    {'L', "max-line-length", "print the maximum display width",       false},
-    {'\0', "help",           "display this help and exit",            false},
-    {'\0', "version",        "output version information and exit",   false},
+struct opt_prototype {
+    bool bytes;
+    bool chars;
+    bool lines;
+    bool max_length;
+    bool words;
+    bool help;
+    bool version;
 };
 
-#define NDEFS (sizeof(opts)/sizeof(opt_type))
+struct opt_prototype options = {0};
+
+#define NL "\n         "
+
+static opt_type opts[] = {
+    {'c', "bytes", &options.bytes, "print the byte counts"},
+    {'m', "chars", &options.chars, "print the character counts"},
+    {'l', "lines", &options.lines, "print the newline counts"},
+    {'L', "max-line-length", &options.max_length,
+     "print the maximum display width"},
+    {'w', "words", &options.words, "print the word counts"},
+    {'\0', "help", &options.help, "display this help and exit"},
+    {'\0', "version", &options.version, "output version information and exit"},
+};
+
+#define NDEFS (sizeof(opts) / sizeof(opt_type))
 
 void print_version();
 void print_help();
-void error_out(const char *format, ...);
 void check_long_opt(const char *opt);
 void check_short_opts(const char *opt);
 
-bool streq(const char *a, const char *b);
 
 int main(int argc, char *argv[]) {
+
+    bool ok = true;
+
     // remove everything before and including the '/'
     char *slash = strrchr(argv[0], '/');
     program_name = slash ? slash + 1 : argv[0];
@@ -53,6 +72,7 @@ int main(int argc, char *argv[]) {
 
         if (argv[i][0] == '-' && !end_options) {
 
+            // end options after '--'
             if (streq(argv[i], "--")) {
                 end_options = true;
                 continue;
@@ -81,13 +101,99 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    // if no arguments, take stdin as file
+    if (total_files == 0) {
+        files[0] = NULL;
+        total_files = 1;
+    }
+
+    if (options.help) {
+        print_help();
+        return 0;
+    }
+
+    if (options.version) {
+        print_version();
+        return 0;
+    }
+
+    // reading files
     for (int i = 0; i < total_files; i++) {
-        if (files[i]) {
-            printf("file %d: %s\n", i + 1, files[i]);
-        } else {
-            printf("file %d: [stdin]\n", i + 1);
+        const char *filename = files[i];
+
+        if (filename == NULL)
+            // stdin
+            // TODO
+            continue;
+
+        FILE *fptr = fopen(filename, "rb");
+        if (fptr == NULL) {
+            warn_file(filename);
+            ok = false;
+            continue;
+        }
+
+        unsigned char buf[4096];
+        size_t n, lines = 0, words = 0, chars = 0, bytes = 0;
+        bool prev_space = true;
+
+        while ((n = fread(buf, 1, sizeof buf, fptr)) > 0) {
+            bytes += n;
+            for (size_t j = 0; j < n; j++) {
+                bool space = isspace(buf[j]);
+                lines += buf[j] == '\n';
+                words += prev_space && !space;
+                chars +=
+                    (buf[j] & 0xC0) != 0x80; // skip UTF-8 continuation bytes
+                prev_space = space;
+            }
+        }
+
+        if (ferror(fptr)) { // e.g. filename is a directory
+            warn_file(filename);
+            ok = false;
+            fclose(fptr);
+            continue;
+        }
+
+        fclose(fptr);
+
+        // padding width
+        int width = 1;
+
+
+        // none of the options are selected -> print all 3
+        bool none = !(options.lines || options.words || options.bytes);
+
+        struct to_print {
+            bool enabled;
+            size_t count;
+        } flags[] = {{options.lines || none, lines},
+                     {options.words || none, words},
+                     {options.bytes || none, bytes},
+                     {options.chars, chars}};
+
+        int selected_options = 0;
+
+        for (int i = 0; i < 4; i++)
+            selected_options += flags[i].enabled;
+
+        // if more than one options selected
+        if (selected_options > 1) {
+            width = digits(bytes);
+        }
+
+        for (int i = 0; i < 4; i++) {
+            if (flags[i].enabled)
+            printf("%*zu ", width, flags[i].count);
+        }
+
+        if (filename) {
+            printf("%s\n", filename);
         }
     }
+
+    return ok ? 0 : 1;
 }
 
 void print_version() {
@@ -119,18 +225,21 @@ void print_help() {
 
     for (size_t i = 0; i < NDEFS; i++) {
         if (opts[i].short_option)
-            printf("  -%c, --%s\n         %s\n", opts[i].short_option, opts[i].long_option, opts[i].description);
+            printf(CLR_WHITE "  -%c, --%s" CLR_RESET NL "%s\n",
+                   opts[i].short_option, opts[i].long_option,
+                   opts[i].description);
         else
-            printf("       --%s\n         %s\n", opts[i].long_option, opts[i].description);
+            printf(CLR_WHITE "      --%s" CLR_RESET NL "%s\n",
+                   opts[i].long_option, opts[i].description);
     }
 
-    printf("Report bugs to: <" REPO_URL ">\n");
+    printf("\nReport bugs to: <" REPO_URL ">\n");
 }
 
 void check_long_opt(const char *opt) {
     for (size_t j = 0; j < NDEFS; j++) {
-        if (streq(opt+2, opts[j].long_option)) {
-            opts[j].flag = true;
+        if (streq(opt + 2, opts[j].long_option)) {
+            *opts[j].flag = true;
             return;
         }
     }
@@ -143,7 +252,7 @@ void check_short_opts(const char *opt) {
         bool no_flag_matched = true;
         for (size_t k = 0; k < NDEFS; k++) {
             if (opt[j] == opts[k].short_option) {
-                opts[k].flag = true;
+                *opts[k].flag = true;
                 no_flag_matched = false;
             }
         }
